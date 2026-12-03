@@ -12,11 +12,23 @@ fun interface TelegramApi {
 
 internal class DeliveryError(message: String, val retry: Long? = null, val missing: Boolean = false) : RuntimeException(message)
 
-class TelegramHttp(private val token: String) : TelegramApi {
-    private val client by lazy { HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build() }
+class TelegramHttp private constructor(
+    private val base: URI,
+    private val bridge: ShemploBridge?,
+) : TelegramApi {
+    constructor(token: String) : this(URI.create("https://api.telegram.org/bot$token/"), null)
+    internal constructor(bridge: ShemploBridge) : this(bridge.baseUrl.resolve("/"), bridge)
+
+    private val client by lazy {
+        HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+            .apply { if (bridge != null) proxy(HttpClient.Builder.NO_PROXY) }
+            .build()
+    }
 
     override fun call(method: String, payload: Data): Any? {
-        val request = HttpRequest.newBuilder(URI.create("https://api.telegram.org/bot$token/$method"))
+        if (bridge != null) require(method == "sendMessage" || method == "editMessageText" || method == "screen")
+        val request = HttpRequest.newBuilder(base.resolve(method))
+            .apply { bridge?.let { header("Authorization", it.authorization) } }
             .timeout(Duration.ofSeconds(if (method == "getUpdates") 35 else 15))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(json(payload))).build()

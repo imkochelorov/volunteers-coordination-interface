@@ -1,5 +1,18 @@
 package coordination
 
+// Follow-ups from the hall checks page store this source after a blank line.
+private val hallSourceLine = Regex("""Проверка Shemplo #tid[0-9]+ · зал (?s:.+)""")
+
+internal fun hallDescriptionSource(description: String): String? {
+    val boundary = description.lastIndexOf("\n\nПроверка Shemplo #tid")
+    return if (boundary < 0) null else description.substring(boundary + 2).takeIf(hallSourceLine::matches)
+}
+
+internal fun teamIds(value: Any?): List<Long> {
+    val selected = value as? List<*> ?: fail(400, "Передайте список команд.")
+    return selected.map(::id).distinct()
+}
+
 internal data class TaskDraft(
     val title: String,
     val description: String,
@@ -7,6 +20,7 @@ internal data class TaskDraft(
     val hallIds: List<Long>,
     val allHalls: Boolean,
     val options: TaskOptions,
+    val teamIds: List<Long>,
 ) {
     companion object {
         fun parse(input: Data): TaskDraft {
@@ -14,7 +28,15 @@ internal data class TaskDraft(
             val description = text(input["description"] ?: "", "Описание", 15000, required = suppliedTitle == null)
             val title = if (suppliedTitle == null) titleFrom(description) else text(suppliedTitle, "Название", 250)
             return TaskDraft(title, description, ids(input["tagIds"]), ids(input["hallIds"]),
-                input.booleanOrDefault("allHalls", false), TaskOptions.parse(input))
+                input.booleanOrDefault("allHalls", false), TaskOptions.parse(input), selectedTeams(input))
+        }
+
+        private fun selectedTeams(input: Data): List<Long> {
+            val legacy = listOfNotNull(input["teamId"]?.let(::id))
+            if ("teamIds" !in input) return legacy
+            val selected = teamIds(input["teamIds"])
+            if ("teamId" in input && selected != legacy) fail(400, "Параметры teamId и teamIds задают разные команды.")
+            return selected
         }
 
         private fun titleFrom(description: String): String {
@@ -54,7 +76,7 @@ internal data class TaskOptions(
 }
 
 internal enum class TaskScope(val code: String) {
-    ALL("all"), HALL("hall"), HOME("home"), CREATED("created"), ASSIGNED("assigned"), MINE("mine"),
+    WATCHING("watching"), ALL("all"), HALL("hall"), HOME("home"), CREATED("created"), ASSIGNED("assigned"), MINE("mine"),
 }
 internal enum class AssignmentFilter(val code: String) {
     ANY(""), FREE("free"), ASSIGNED("assigned"), WAITING("waiting"),
@@ -71,6 +93,8 @@ internal data class TaskFilter(
     val assignment: AssignmentFilter,
     val blockedOnly: Boolean,
     val questionsOnly: Boolean,
+    val teamId: Long?,
+    val currentShift: Boolean,
 ) {
     companion object {
         fun parse(query: Data) = TaskFilter(
@@ -84,6 +108,12 @@ internal data class TaskFilter(
             AssignmentFilter.entries.firstOrNull { it.code == query.string("assignment") } ?: AssignmentFilter.ANY,
             query.enabled("blocked") || query.string("blocked") == "true",
             query.enabled("openQuestions") || query.string("openQuestions") == "true",
+            query["teamId"]?.let(::id),
+            when (query.string("shift")) {
+                "" -> false
+                "current" -> true
+                else -> fail(400, "Неизвестный режим смены.")
+            },
         )
     }
 }

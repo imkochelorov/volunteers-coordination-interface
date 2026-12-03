@@ -26,6 +26,10 @@ data class Config(
     val telegramUsername: String = "",
     val secure: Boolean = false,
     val publicOrigin: String = "",
+    val telegramMode: TelegramMode = TelegramMode.STANDALONE,
+    val hallChecks: HallCheckSource? = null,
+    val shemploBridge: ShemploBridge? = null,
+    val uiDirectory: Path? = null,
 ) {
     companion object {
         fun load(): Config {
@@ -40,39 +44,38 @@ data class Config(
                 }
             }.toMap() else emptyMap()
             fun get(name: String, fallback: String = "") = (System.getenv(name) ?: file[name]).orEmpty().ifEmpty { fallback }
-            val token = get("TELEGRAM_BOT_TOKEN")
-            val username = get("TELEGRAM_BOT_USERNAME").removePrefix("@")
+            val mode = TelegramMode.parse(get("TELEGRAM_MODE", "standalone"))
+            val token = if (mode == TelegramMode.STANDALONE) get("TELEGRAM_BOT_TOKEN") else ""
+            val username = if (mode == TelegramMode.STANDALONE) get("TELEGRAM_BOT_USERNAME").removePrefix("@") else ""
             require(token.isEmpty() || username.matches(Regex("[A-Za-z0-9_]{5,32}"))) {
                 "Для Telegram задайте корректный TELEGRAM_BOT_USERNAME."
             }
             return Config(get("HOST", "127.0.0.1"), get("PORT", "4319").toInt(),
                 get("DATABASE_PATH", "data/app.sqlite"), get("ADMIN_LOGIN", "admin"), get("ADMIN_PASSWORD").ifEmpty { null },
-                token, username, get("SECURE_COOKIES") == "1", get("PUBLIC_ORIGIN"))
+                token, username, get("SECURE_COOKIES") == "1", get("PUBLIC_ORIGIN"), mode,
+                HallCheckSource.configured(get("SHEMPLO_DATABASE_PATH"), get("SHEMPLO_CHAT_ID"), get("SHEMPLO_THREAD_ID"), mode),
+                if (mode == TelegramMode.EXTERNAL) ShemploBridge.configured(get("SHEMPLO_BRIDGE_URL"),
+                    get("SHEMPLO_BRIDGE_SECRET"), get("SHEMPLO_BOT_USERNAME")) else null,
+                get("TRACKER_UI_DIR").takeIf { it.isNotBlank() }?.let { Path.of(it) })
         }
     }
 }
 
 private val sessionCookie = Regex("(?:^|;\\s*)coord_session=([a-f0-9]{64})(?=;|$)")
-private val files = mapOf("/" to ("index.html" to "text/html"), "/index.html" to ("index.html" to "text/html"),
-    "/app.js" to ("app.js" to "text/javascript"),
-    "/ui.js" to ("ui.js" to "text/javascript"),
-    "/login-screen.js" to ("login-screen.js" to "text/javascript"),
-    "/style.css" to ("style.css" to "text/css"),
-    "/assets/lidia-perovskaya.jpg" to ("assets/lidia-perovskaya.jpg" to "image/jpeg"),
-    "/assets/neerc-balloon.png" to ("assets/neerc-balloon.png" to "image/png"),
-    "/assets/nerc-contest.jpg" to ("assets/nerc-contest.jpg" to "image/jpeg"),
-    "/assets/nerc-team.jpg" to ("assets/nerc-team.jpg" to "image/jpeg"),
-    "/assets/nerc-logo.svg" to ("assets/nerc-logo.svg" to "image/svg+xml"),
-    "/assets/manrope.ttf" to ("assets/manrope.ttf" to "font/ttf"),
-    "/assets/OFL-Manrope.txt" to ("assets/OFL-Manrope.txt" to "text/plain"),
-    "/assets/LUCIDE-LICENSE.txt" to ("assets/LUCIDE-LICENSE.txt" to "text/plain"),
-)
-class Application(private val config: Config, api: TelegramApi = TelegramHttp(config.telegramToken)) : Closeable {
+// JSON can escape one clipboard byte as six bytes. The last MiB covers the confirmation IDs.
+private const val NEERC_REQUEST_LIMIT = 7 * NEERC_TSV_LIMIT
+class Application(private val config: Config, api: TelegramApi? = null) : Closeable {
+    private val bindAddress = InetSocketAddress(config.host, config.port)
+    private val uiDirectory = config.uiDirectory?.let { path ->
+        require(bindAddress.address?.isLoopbackAddress == true) { "TRACKER_UI_DIR доступен только на loopback-адресе." }
+        require(Files.isDirectory(path)) { "TRACKER_UI_DIR должен указывать на каталог интерфейса." }
+        path.toRealPath()
+    }
     val db = Database(config.database)
     val domain = Domain(db)
     private val discussions = Discussions(domain)
-    val bot = Telegram(domain, discussions, config.telegramToken.isNotEmpty(), config.telegramUsername, api)
-    private val routes = Api(domain, discussions, bot)
+    val bot = Telegram(domain, discussions, config, api)
+    private val routes = Api(domain, discussions, bot, config.hallChecks)
     private val executor = ThreadPoolExecutor(8, 8, 0, TimeUnit.SECONDS,
         ArrayBlockingQueue(64), ThreadPoolExecutor.CallerRunsPolicy())
     private val server = try {
@@ -84,7 +87,7 @@ class Application(private val config: Config, api: TelegramApi = TelegramHttp(co
                     hashPassword(password), json(listOf("admin", "organizer")), stamp())
             }
         }
-        HttpServer.create(InetSocketAddress(config.host, config.port), 32).also {
+        HttpServer.create(bindAddress, 32).also {
             it.executor = executor
             it.createContext("/", ::handle)
         }
@@ -125,15 +128,21 @@ class Application(private val config: Config, api: TelegramApi = TelegramHttp(co
                 val path = exchange.requestURI.rawPath
                 val method = exchange.requestMethod
                 if (method == "GET" && path == "/health") {
-                    respond(exchange, 200, mapOf("ok" to (db.one("SELECT 1") != null), "telegramConfigured" to config.telegramToken.isNotEmpty()))
+                    respond(exchange, 200, mapOf("ok" to (db.one("SELECT 1") != null),
+                        "telegramConfigured" to bot.configured, "telegramMode" to config.telegramMode.code))
+                    return
+                }
+                if (path == "/internal/shemplo/update") {
+                    val bridge = config.shemploBridge?.takeIf { config.telegramMode == TelegramMode.EXTERNAL }
+                        ?: fail(404, "Мост Shemplo не настроен.")
+                    if (!exchange.remoteAddress.address.isLoopbackAddress) fail(403, "Требуется локальное подключение.")
+                    bridge.authorize(exchange.requestHeaders.getFirst("Authorization"))
+                    if (method != "POST") fail(405, "Требуется POST.")
+                    respond(exchange, 200, bot.handleExternal(readBody(exchange)))
                     return
                 }
                 if (method == "GET" && !path.startsWith("/api/")) {
-                    val (file, type) = files[path] ?: fail(404, "Страница не найдена.")
-                    val data = checkNotNull(javaClass.getResourceAsStream("/public/$file")).use { stream -> stream.readAllBytes() }
-                    headers.set("Content-Type", if (type.startsWith("text/")) "$type; charset=utf-8" else type)
-                    headers.set("Cache-Control", "no-cache")
-                    send(exchange, 200, data)
+                    StaticFiles.serve(exchange, path, uiDirectory)
                     return
                 }
                 if (method !in listOf("GET", "POST")) {
@@ -143,15 +152,22 @@ class Application(private val config: Config, api: TelegramApi = TelegramHttp(co
                 val origin = exchange.requestHeaders.getFirst("Origin")
                 val expected = config.publicOrigin.ifEmpty { "http://${exchange.requestHeaders.getFirst("Host")}" }
                 if (method == "POST" && origin != null && origin != expected) fail(403, "Источник запроса не разрешён.")
+                val token = sessionCookie.find(exchange.requestHeaders.getFirst("Cookie").orEmpty())?.groupValues?.get(1)
+                val csrf = exchange.requestHeaders.getFirst("X-CSRF-Token")
+                if (method == "POST" && (path == NEERC_PREVIEW || path == NEERC_IMPORT)) {
+                    val apply = path == NEERC_IMPORT
+                    respond(exchange, 200, routes.neercImport(token, csrf, apply) { readBody(exchange, NEERC_REQUEST_LIMIT) })
+                    return
+                }
                 val body = if (method == "POST") readBody(exchange) else emptyMap()
                 val result = if (method == "POST" && path == "/api/login") {
                     val login = routes.login(exchange.remoteAddress.address.hostAddress, body)
                     headers.set("Set-Cookie", cookie(login.token, SESSION_DURATION_SECONDS))
                     mapOf("user" to login.user.response(), "csrf" to login.csrf)
                 } else {
-                    val token = sessionCookie.find(exchange.requestHeaders.getFirst("Cookie").orEmpty())?.groupValues?.get(1)
-                    val response = routes.handle(path, method, token, exchange.requestHeaders.getFirst("X-CSRF-Token"),
+                    val response = routes.handle(path, method, token, csrf,
                         exchange.requestHeaders.getFirst("Idempotency-Key"), query(exchange), body)
+                    if (method == "POST") bot.wakeDelivery()
                     if (method == "POST" && path == "/api/logout") headers.set("Set-Cookie", cookie("", 0))
                     response
                 }
@@ -165,12 +181,12 @@ class Application(private val config: Config, api: TelegramApi = TelegramHttp(co
         }
     }
 
-    private fun readBody(exchange: HttpExchange): Data {
+    private fun readBody(exchange: HttpExchange, limit: Int = 65536): Data {
         if (exchange.requestHeaders.getFirst("Content-Type")?.substringBefore(';')?.trim()?.lowercase() != "application/json") {
             fail(415, "Отправьте данные в формате JSON.")
         }
-        val bytes = exchange.requestBody.readNBytes(65537)
-        if (bytes.size > 65536) fail(413, "Слишком большой запрос.")
+        val bytes = exchange.requestBody.readNBytes(limit + 1)
+        if (bytes.size > limit) fail(413, "Слишком большой запрос.")
         if (bytes.isEmpty()) return emptyMap()
         val value = try {
             decode(UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString())

@@ -53,15 +53,34 @@ internal class Members(private val db: Database) {
 
     fun find(id: Long): Member? = db.one("SELECT $columns FROM users WHERE id=?", id)?.let(::member)
 
+    fun requirePoolManager(id: Long) {
+        val member = find(id)
+        if (member == null || !member.profile.active || !member.isManager) fail(400, "Выберите активного менеджера пула.")
+    }
+
     fun roster(): List<Member> = db.all("SELECT $columns FROM users ORDER BY name").map(::member)
 
-    fun activeVolunteers(managerId: Long?): List<Member> {
-        val rows = if (managerId == null) {
-            db.all("SELECT $columns FROM users WHERE active=1 ORDER BY name")
-        } else {
-            db.all("SELECT $columns FROM users WHERE active=1 AND manager_id=? ORDER BY name", managerId)
+    fun activeVolunteers(managerId: Long?, teamId: Long? = null): List<Member> {
+        val args = mutableListOf<Long>()
+        val query = buildString {
+            append("SELECT $columns FROM users WHERE active=1")
+            if (managerId != null) {
+                append(" AND manager_id=?")
+                args.add(managerId)
+            }
+            if (teamId != null) {
+                append(""" AND id IN (
+                    SELECT user_id FROM work_team_members WHERE team_id=?
+                    UNION ALL
+                    SELECT a.volunteer_id FROM work_team_tasks wt
+                    JOIN tasks t ON t.id=wt.task_id JOIN assignments a ON a.task_id=t.id
+                    WHERE wt.team_id=? AND t.status IN ('queued','in_progress'))""")
+                args.add(teamId)
+                args.add(teamId)
+            }
+            append(" ORDER BY name")
         }
-        return rows.map(::member).filter(Member::isVolunteer)
+        return db.all(query, *args.toTypedArray()).map(::member).filter(Member::isVolunteer)
     }
 
     fun passwordHash(id: Long): String? = db.one("SELECT password_hash FROM users WHERE id=?", id)?.get("password_hash") as? String

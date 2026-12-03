@@ -5,10 +5,16 @@ internal class DeliveryQueue(private val domain: Domain) {
 
     fun list(actor: Long): Data {
         val user = domain.manager(actor)
-        return mapOf("deliveries" to db.all("""SELECT o.id,o.user_id AS userId,u.name AS userName,o.task_id AS taskId,
-            o.kind,o.status,o.attempts,o.last_error AS error,o.created_at AS createdAt FROM outbox o JOIN users u ON u.id=o.user_id
-            WHERE o.status!='sent' AND (?=1 OR u.manager_id=?) ORDER BY o.id DESC LIMIT 200""",
-            if (user.isAdmin) 1 else 0, actor))
+        val from = "FROM users u JOIN outbox o ON o.user_id=u.id"
+        val scope = if (user.isAdmin) "WHERE 1=1" else "WHERE u.manager_id=?"
+        val args = if (user.isAdmin) emptyArray() else arrayOf<Any?>(actor)
+        val progress = db.one("""SELECT count(*) AS total,
+            count(CASE WHEN o.status='sent' THEN 1 END) AS handled $from $scope""", *args)
+        val deliveries = db.all("""SELECT o.id,o.user_id AS userId,u.name AS userName,o.task_id AS taskId,
+            ${taskIdentifierSql("t")} AS taskIdentifier,o.kind,o.status,o.attempts,o.last_error AS error,o.created_at AS createdAt
+            $from LEFT JOIN tasks t ON t.id=o.task_id $scope
+            AND o.status!='sent' ORDER BY o.id DESC LIMIT 200""", *args)
+        return mapOf("deliveries" to deliveries, "progress" to progress)
     }
 
     fun retry(actor: Long, id: Long): Data = db.transaction {

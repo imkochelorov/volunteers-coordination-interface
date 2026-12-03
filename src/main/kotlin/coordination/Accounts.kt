@@ -12,7 +12,8 @@ internal class Accounts(private val domain: Domain) {
         validateProfile(actor, previous, edit.profile)
 
         val passwordHash = edit.newPassword?.let(::hashPassword)
-        val storedHash = passwordHash ?: previous?.id?.let(members::passwordHash)
+        if (passwordHash != null && edit.profile.login == null) fail(400, "Для входа по паролю укажите логин.")
+        val storedHash = if (edit.profile.login == null) null else passwordHash ?: previous?.id?.let(members::passwordHash)
         if (edit.profile.hasWebAccess && storedHash.isNullOrEmpty()) {
             fail(400, "Для веб-доступа задайте пароль от 12 символов.")
         }
@@ -33,10 +34,8 @@ internal class Accounts(private val domain: Domain) {
         }
         profile.managerId?.let { managerId ->
             if (Role.VOLUNTEER !in profile.roles) fail(400, "Пул назначается волонтёру.")
-            val manager = members.find(managerId)
-            if (managerId == previous?.id || manager == null || !manager.profile.active || !manager.isManager) {
-                fail(400, "Выберите активного менеджера пула.")
-            }
+            if (managerId == previous?.id) fail(400, "Выберите активного менеджера пула.")
+            members.requirePoolManager(managerId)
         }
         if (previous?.id == actor && (!profile.active || Role.ADMIN !in profile.roles)) {
             fail(409, "Нельзя отключить собственный административный доступ.")
@@ -55,10 +54,17 @@ internal class Accounts(private val domain: Domain) {
         if (poolChanged || accessChanged) {
             db.execute("DELETE FROM link_tokens WHERE user_id=? AND used_at IS NULL", id)
             db.execute("DELETE FROM telegram_state WHERE user_id=?", id)
+            db.execute("DELETE FROM telegram_task_drafts WHERE user_id=?", id)
+        }
+        val wasVisibleVolunteer = previous.profile.active && previous.isVolunteer
+        val isVisibleVolunteer = profile.active && Role.VOLUNTEER in profile.roles
+        if (wasVisibleVolunteer != isVisibleVolunteer || isVisibleVolunteer && poolChanged) {
+            db.execute("""UPDATE work_teams SET version=version+1
+                WHERE id IN (SELECT team_id FROM work_team_members WHERE user_id=?)""", id)
         }
         if (poolChanged) db.execute("DELETE FROM volunteer_personal_tags WHERE volunteer_id=?", id)
 
-        val webAccessRevoked = !profile.active || !profile.hasWebAccess
+        val webAccessRevoked = !profile.active || profile.login == null
         val loginChanged = previous.profile.login != profile.login
         if (webAccessRevoked || passwordChanged || loginChanged) {
             db.execute("DELETE FROM sessions WHERE user_id=?", id)

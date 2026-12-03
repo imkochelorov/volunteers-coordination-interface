@@ -5,7 +5,9 @@ private const val ATTEMPT_WINDOW_MS = 15 * 60 * 1000L
 private const val MAX_ATTEMPTS = 5
 private val dummyPasswordHash = "0".repeat(32) + ":" + "0".repeat(128)
 
-internal data class Session(val userId: Long, val tokenHash: String, val csrf: String)
+internal data class Session(val user: Member, val tokenHash: String, val csrf: String) {
+    val userId get() = user.id
+}
 internal data class SignIn(val user: Member, val token: String, val csrf: String)
 
 internal class Sessions(private val domain: Domain) {
@@ -28,7 +30,7 @@ internal class Sessions(private val domain: Domain) {
             val current = credentials(login)
             val user = current?.let { domain.members.find(it.userId) }
             if (!valid || snapshot == null || snapshot != current || user == null ||
-                !user.profile.active || !user.profile.hasWebAccess
+                !user.profile.active
             ) {
                 recordFailedAttempt(key, now)
                 return@transaction null
@@ -77,8 +79,8 @@ internal class Sessions(private val domain: Domain) {
         val row = db.one("SELECT user_id,csrf FROM sessions WHERE token_hash=? AND expires_at>?", tokenHash, milliseconds())
             ?: signInRequired()
         val user = domain.members.find(row.requiredLong("user_id")) ?: signInRequired()
-        if (!user.profile.active || !user.profile.hasWebAccess) signInRequired()
-        val session = Session(user.id, tokenHash, row.string("csrf"))
+        if (!user.profile.active || (!user.profile.hasWebAccess && user.profile.login == null)) signInRequired()
+        val session = Session(user, tokenHash, row.string("csrf"))
         if (verifyCsrf && csrf != session.csrf) fail(403, "Обновите страницу: проверка безопасности не пройдена.")
         return session
     }

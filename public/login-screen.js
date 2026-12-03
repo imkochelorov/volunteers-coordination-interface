@@ -49,7 +49,7 @@ export function renderLoginScreen(error) {
       <label class="field">Пароль <input name="password" type="password" autocomplete="current-password" required></label>
       <button class="button primary" type="submit">Войти ${icon("arrow")}</button>
       ${error ? `<div class="inline-error" role="alert">${esc(error)}</div>` : ""}
-      <p>Веб-доступ выдаёт администратор. Волонтёры работают через Telegram.</p>
+      <p>Логин для входа в трекер выдаёт администратор.</p>
     </form>
   </main>`;
 }

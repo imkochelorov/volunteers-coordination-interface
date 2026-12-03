@@ -10,6 +10,9 @@ enum class TaskStatus(val code: String) {
         get() = this == DONE || this == CANCELLED
 
     companion object {
+        fun fromInput(value: Any?): TaskStatus = entries.firstOrNull { it.code == value }
+            ?: fail(400, "Выберите существующий статус задачи.")
+
         fun fromCode(code: String): TaskStatus =
             entries.firstOrNull { it.code == code } ?: error("Unknown task status: $code")
     }
@@ -28,9 +31,11 @@ enum class TaskPriority(val code: String, val label: String) {
 
 data class Task(
     val id: Long,
+    val identifier: String,
     val groupId: Long,
     val title: String,
     val description: String,
+    val textVersion: Long,
     val authorId: Long,
     val hallId: Long?,
     val tagIds: List<Long>,
@@ -45,14 +50,16 @@ data class Task(
     val updatedAt: String,
 ) {
     fun isUnassigned(hasAssignments: Boolean): Boolean =
-        status == TaskStatus.QUEUED && claimedBy == null && assignedBy == null && !hasAssignments
+        !status.isTerminal && claimedBy == null && assignedBy == null && !hasAssignments
 
     companion object {
         fun fromRow(row: Data) = Task(
             id = row.requiredLong("id"),
+            identifier = taskIdentifier(row.requiredLong("id"), row["identifier_prefix"] as? String),
             groupId = row.requiredLong("group_id"),
             title = row.string("title"),
             description = row.string("description"),
+            textVersion = row.requiredLong("text_version"),
             authorId = row.requiredLong("author_id"),
             hallId = row.longOrNull("hall_id"),
             tagIds = row.jsonList("tag_ids").map {
@@ -80,18 +87,23 @@ data class TaskSummary(
     val openQuestions: Int,
     val awaitingReply: Boolean,
     val awaitingConfirmation: Boolean,
+    val teamIds: List<Long>,
+    val publicationTitle: String,
 ) {
     val awaitingAcceptance: Boolean
         get() = task.status == TaskStatus.QUEUED && assignments.isNotEmpty()
 
     fun toResponse(): Data = mapOf(
         "id" to task.id,
+        "identifier" to task.identifier,
         "groupId" to task.groupId,
+        "publicationTitle" to publicationTitle,
         "title" to task.title,
         "description" to task.description,
         "authorId" to task.authorId,
         "hallId" to task.hallId,
         "tagIds" to task.tagIds,
+        "teamIds" to teamIds,
         "status" to task.status.code,
         "priority" to task.priority.code,
         "needsStrongVolunteers" to task.needsStrongVolunteers,
